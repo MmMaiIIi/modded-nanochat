@@ -90,7 +90,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     Key properties:
     - Every row starts with BOS
     - 100% utilization (no padding, every token is trained on)
-    - Approximately 35% of all tokens are discarded due to cropping  TODO! dive into the detail shape of data may make it better?
+    - Approximately 35% of all tokens are discarded due to cropping  TODO! 35% in default max_seq_len=2048, dive into the detail shape of data may make it better?
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
 
@@ -163,3 +163,153 @@ def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     """Helper that omits state_dict from yields."""
     for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(*args, **kwargs):
         yield inputs, targets
+
+if __name__ == "__main__":
+    import time
+    from nanochat.tokenizer import get_tokenizer
+
+    t0_total = time.perf_counter()
+
+    tokenizer = get_tokenizer()
+    row_capacity = 2048 + 1
+    split = "train"
+    resume_state_dict = None
+    tokenizer_batch_size = 128
+    batches = _document_batches(split, resume_state_dict, tokenizer_batch_size)
+    bos_token = tokenizer.get_bos_token_id()
+
+    doc_buffer = []
+    buffer_size = 1000
+    tokenizer_threads = 4
+
+    total_docs = 0
+    total_tokens_seen = 0
+    cropped_docs = 0
+    cropped_tokens = 0
+    total_rows = 0
+
+    # timing stats
+    refill_calls = 0
+    refill_time = 0.0
+    packing_time = 0.0
+
+    # 用可变状态，别再让 pq_idx/epoch 在函数里变成局部幽灵
+    state = {
+        "pq_idx": 0,
+        "rg_idx": 0,
+        "epoch": 1,
+        "done": False,
+    }
+
+    max_parquet = 370   # 统计前 5 个 parquet: pq_idx = 0,1,2,3,4
+
+    def refill_buffer():
+        nonlocal_refill_start = time.perf_counter()
+
+        if state["done"]:
+            return
+
+        doc_batch, (pq_idx, rg_idx, epoch) = next(batches)
+
+        # 一旦读到第 5 号 parquet（即 pq_idx == 5），直接停
+        if pq_idx >= max_parquet:
+            state["done"] = True
+            return
+
+        state["pq_idx"] = pq_idx
+        state["rg_idx"] = rg_idx
+        state["epoch"] = epoch
+
+        token_lists = tokenizer.encode(
+            doc_batch,
+            prepend=bos_token,
+            num_threads=tokenizer_threads
+        )
+        for tokens in token_lists:
+            doc_buffer.append(tokens)
+
+        return time.perf_counter() - nonlocal_refill_start
+
+    while not state["done"] or len(doc_buffer) > 0:
+        row_start = time.perf_counter()
+        pos = 0
+
+        while pos < row_capacity:
+            while len(doc_buffer) < buffer_size and not state["done"]:
+                dt = refill_buffer()
+                if dt is not None:
+                    refill_calls += 1
+                    refill_time += dt
+
+            # 没新数据且 buffer 也空了，就彻底结束
+            if len(doc_buffer) == 0:
+                break
+
+            remaining = row_capacity - pos
+
+            best_idx = -1
+            best_len = 0
+            for i, doc in enumerate(doc_buffer):
+                doc_len = len(doc)
+                if doc_len <= remaining and doc_len > best_len:
+                    best_idx = i
+                    best_len = doc_len
+
+            if best_idx >= 0:
+                doc = doc_buffer.pop(best_idx)
+                doc_len = len(doc)
+                pos += doc_len
+                total_tokens_seen += doc_len
+                total_docs += 1
+            else:
+                shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
+                doc = doc_buffer.pop(shortest_idx)
+
+                pos += remaining
+                cropped_tokens += len(doc) - remaining
+                total_tokens_seen += len(doc)
+                cropped_docs += 1
+                total_docs += 1
+
+        # 这一 row 至少装过一点东西，才算一行
+        if pos > 0:
+            total_rows += 1
+
+        packing_time += time.perf_counter() - row_start
+
+        # 当前 row 连一份都填不满，而且也不会再有新数据了
+        if state["done"] and len(doc_buffer) == 0:
+            break
+
+    total_time = time.perf_counter() - t0_total
+
+    print(f"stopped at pq_idx: {state['pq_idx']}")
+    print(f"total_rows: {total_rows}")
+    print(f"total_docs: {total_docs}")
+    print(f"cropped docs: {cropped_docs}/{total_docs} = {cropped_docs/total_docs:.2%}")
+    print(f"cropped tokens: {cropped_tokens}/{total_tokens_seen} = {cropped_tokens/total_tokens_seen:.2%}")
+    print()
+    print(f"refill calls: {refill_calls}")
+    print(f"refill time: {refill_time:.4f}s")
+    print(f"packing time: {packing_time:.4f}s")
+    print(f"total time: {total_time:.4f}s")
+    if total_rows > 0:
+        print(f"time per row: {total_time / total_rows:.6f}s")
+    if total_docs > 0:
+        print(f"time per doc: {total_time / total_docs:.6f}s")
+
+    """
+    last result:
+    stopped at pq_idx: 49
+    total_rows: 960904
+    total_docs: 2671616
+    cropped docs: 911794/2671616 = 34.13%
+    cropped tokens: 770776670/2739668966 = 28.13%
+
+    refill calls: 20872
+    refill time: 597.6213s
+    packing time: 1033.8337s
+    total time: 1034.0556s
+    time per row: 0.001076s
+    time per doc: 0.000387s
+    """

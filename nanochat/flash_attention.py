@@ -29,11 +29,15 @@ def _load_flash_attention_3():
         # FA3 kernels are compiled for Hopper (sm90) only
         # Ada (sm89), Blackwell (sm100) need SDPA fallback until FA3 is recompiled
         if major != 9:
+            print("[FA3] Not Hopper (sm90), skip FA3")
             return None
         import os
         os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         from kernels import get_kernel
-        return get_kernel('varunneal/flash-attention-3').flash_attn_interface
+        kernel_mod = get_kernel("varunneal/flash-attention-3")
+        fa3 = kernel_mod.flash_attn_interface
+        print("[FA3] Loaded successfully")
+        return fa3
     except Exception:
         return None
 

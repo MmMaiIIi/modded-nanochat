@@ -81,9 +81,6 @@ I've published a number of guides that might contain helpful information, most r
 │   ├── base_train.py               # Base model: train
 │   ├── tok_eval.py                 # Tokenizer: evaluate compression rate
 │   └── tok_train.py                # Tokenizer: train it
-├── tmp
-│   ├── report                      # header.md...
-│   ├── tokenizer                   # token_bytes.pt, tokenizer.pkl...
 └── uv.lock
 ```
 

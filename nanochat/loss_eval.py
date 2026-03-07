@@ -24,6 +24,7 @@ def evaluate_bpb(model, batches, steps, token_bytes):
     It is a 1D tensor of shape (vocab_size,), indicating the number of bytes for
     each token id, or 0 if the token is to not be counted (e.g. special tokens).
     """
+    # record the losses
     total_nats = torch.tensor(0.0, dtype=torch.float32, device=model.get_device())
     total_bytes = torch.tensor(0, dtype=torch.int64, device=model.get_device())
     batch_iter = iter(batches)
@@ -57,8 +58,8 @@ def evaluate_bpb(model, batches, steps, token_bytes):
         dist.all_reduce(total_bytes, op=dist.ReduceOp.SUM)
     # move both to cpu, calculate bpb and return
     total_nats = total_nats.item()
-    token_bytes = token_bytes.item()
-    if token_bytes == 0:
+    total_bytes = total_bytes.item()
+    if total_bytes == 0:
         return float('inf')
     bpb = total_nats / (math.log(2) * total_bytes)
     return bpb
